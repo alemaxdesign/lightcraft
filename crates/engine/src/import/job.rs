@@ -31,12 +31,18 @@ pub struct ImportJob {
     mode: ImportMode,
     lib_dir: Option<PathBuf>,
     copy_root: Option<PathBuf>,
+    /// [`ImportOptions::backup`], when the import copies or moves.
+    backup_root: Option<PathBuf>,
     /// The library as it was when the import was set up, until it is looked up
     /// ([`ImportJob::look_up_library`], with the first files): setting an import up is the
     /// session's thread, and a table of a library of millions of photos takes seconds. With it,
     /// whether a photo in Recently Deleted is passed over (an import that replaces such photos,
     /// as the options said when the import was set up).
     pub(super) library: Option<(lightcraft_catalog::Catalog, bool)>,
+    /// The library's files and the ones earlier batches brought in, by stem: what each batch's
+    /// files are ranked against for the shared stem sidecars ([`crate::sidecar::ImportStems::against`]).
+    /// Made with the first files, from the library as it was then.
+    stem_rivals: Option<crate::sidecar::StemRivals>,
     /// path → (photo, a Local browse record?)
     pub(super) by_path: HashMap<String, (PhotoId, bool, Option<String>)>,
     /// path → the size the record of a browsed (Local) file has: a file of another size has been replaced since
@@ -49,6 +55,8 @@ pub struct ImportJob {
     /// Probes from a preceding scan (not read again).
     pub(super) cache: HashMap<String, ProbeInfo>,
     pub(super) naming: crate::sidecar::SidecarNaming,
+    /// How face regions that don't say how the photo was turned are read ([`crate::sidecar::XmpPrefs::region_frame`]).
+    pub(super) region_frame: lightcraft_meta::RegionFrame,
     /// The `.xmp` names in the folders [`ImportJob::expand`] listed.
     pub(super) listed: ListedFolders,
     now: String,
@@ -61,12 +69,19 @@ pub struct ImportJob {
     /// ones read so far: the step before they are handled.
     pub read_total: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     pub read_done: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// How the files that may end on a preset's Auto white balance are read ([`super::auto_read`]).
+    auto_reader: super::auto_read::AutoReader,
+    /// How the scans a converting import measures are read ([`super::negative_read`]).
+    scan_reader: super::negative_read::ScanReader,
 }
 
 /// The outcome of [`ImportJob::prepare`] for one batch, in file order.
 #[derive(Debug, Default)]
 pub struct Prepared {
     pub scanned: usize,
+    /// A Cancel left files of the batch undone (they have no item): the batch is not the whole of
+    /// what was asked. A Cancel that came after the last file was prepared leaves this `false`.
+    pub cut_short: bool,
     /// What [`ImportJob::prepare`]'s folder walk left out.
     pub skipped: super::types::Skipped,
     pub(super) items: Vec<PreparedItem>,
@@ -86,6 +101,9 @@ pub(super) enum PreparedItem {
         file: Option<Box<FileFacts>>,
     },
     Failed(String, String),
+    /// A file a Cancel stopped before its Auto white balance or scan was read: what the import wrote for it is removed,
+    /// and it is neither imported nor reported as a failure (the file is as good as it was).
+    Cancelled,
     Kept(Kept),
     Ready(Box<ReadyFile>),
 }
@@ -97,9 +115,65 @@ pub(super) struct ReadyFile {
     pub(super) info: ProbeInfo,
     pub(super) sidecar: Option<crate::sidecar::SidecarData>,
     pub(super) placed: Option<crate::import_move::Placed>,
+    /// [`ImportOptions::backup`]: its backup copy, or why it has none. `None`: no backup asked for.
+    pub(super) backup: Option<Result<String, String>>,
+    /// What this import wrote at the destination for the file and a cancelled import removes: a Copy's photo and each
+    /// backup copy this import made (not a backup that was already there). A Move's photo is `placed`.
+    pub(super) written: Vec<crate::import_move::Written>,
+    /// The file's thumbnail source, read for the Auto white balance of a preset ([`super::auto_read`]); `None` when
+    /// no preset of the import names Auto and the file's sidecar does not select Auto alone, or the file did not decode.
+    pub(super) auto_read: Option<super::auto_read::AutoRead>,
+    /// The measurement of the scan, when the settings the file is predicted to end with convert a negative without one
+    /// ([`super::negative_read`]).
+    pub(super) scan: Option<super::negative_read::ScanRead>,
+}
+
+impl ReadyFile {
+    /// Remove what this import put on disk for the file, each only while it is still the file this import wrote: a
+    /// Move's placed copy, a Copy's photo, the backup copies made.
+    pub(super) fn undo_disk(&self) {
+        if let Some(pl) = &self.placed {
+            crate::import_move::rollback(pl);
+        }
+        crate::import_move::remove_written(&self.written);
+    }
 }
 
 impl Prepared {
+    /// Forget the thumbnail sources read for Auto white balance, as when no file decoded.
+    #[cfg(test)]
+    pub(crate) fn forget_auto_reads(&mut self) {
+        for it in &mut self.items {
+            if let PreparedItem::Ready(r) = it {
+                r.auto_read = None;
+            }
+        }
+    }
+
+    /// Per ready file with an Auto read: whether its Auto is that of a converted negative.
+    #[cfg(test)]
+    pub(crate) fn auto_reads_converting(&self) -> Vec<bool> {
+        self.items.iter().filter_map(|it| if let PreparedItem::Ready(r) = it { r.auto_read.as_ref().map(|a| a.converts()) } else { None }).collect()
+    }
+
+    /// Per ready file with an Auto read: whether its pixels were kept (a negative conversion may need them).
+    #[cfg(test)]
+    pub(crate) fn auto_reads_with_pixels(&self) -> Vec<bool> {
+        self.items.iter().filter_map(|it| if let PreparedItem::Ready(r) = it { r.auto_read.as_ref().map(|a| a.has_pixels()) } else { None }).collect()
+    }
+
+    /// Read the Auto white balance pixels of the batch again, as [`ImportJob::prepare`] does with `cancel` as it is now:
+    /// whether a Cancel left a file unread.
+    #[cfg(test)]
+    pub(crate) fn read_autos(&mut self, job: &ImportJob, cancel: &std::sync::atomic::AtomicBool) -> bool {
+        job.auto_reader.read(&mut self.items, cancel)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn read_scans(&mut self, job: &ImportJob, cancel: &std::sync::atomic::AtomicBool) -> bool {
+        job.scan_reader.read(&job.auto_reader, &mut self.items, cancel)
+    }
+
     /// Undo what the batch did on disk that only a commit would make permanent: files placed by a
     /// Move (their sources were never touched). Copies stay, like copies of a failed commit.
     pub fn rollback(&self) {
@@ -140,7 +214,7 @@ impl Prepared {
                 items.push(item);
                 continue;
             };
-            let ReadyFile { path, stored, info, sidecar, placed } = *ready;
+            let ReadyFile { path, stored, info, sidecar, placed, backup, written, auto_read, scan } = *ready;
             let existing_path = paths.get(&normalize_import_path(&stored)).copied().or_else(|| paths.get(&normalize_import_path(&path)).copied());
             let existing_hash = info.content_hash.as_ref().and_then(|hash| hashes.get(hash).copied());
             if let Some(existing) = existing_path.or(existing_hash) {
@@ -152,14 +226,55 @@ impl Prepared {
                     existing: Some(existing),
                     reason: if existing_path.is_some() { "path" } else { "content" },
                     hash: info.content_hash,
-                    file: Some(Box::new(FileFacts { meta: info.meta, captured: info.captured, orientation: info.orientation, sidecar })),
+                    file: Some(Box::new(FileFacts {
+                        meta: info.meta,
+                        captured: info.captured,
+                        orientation: info.orientation,
+                        stated_orientation: info.stated_orientation,
+                        sidecar,
+                        proraw_local_tone: info.proraw_local_tone,
+                    })),
                 });
             } else {
-                items.push(PreparedItem::Ready(Box::new(ReadyFile { path, stored, info, sidecar, placed })));
+                items.push(PreparedItem::Ready(Box::new(ReadyFile { path, stored, info, sidecar, placed, backup, written, auto_read, scan })));
             }
         }
         self.items = items;
     }
+}
+
+/// Why `backup` can't be an import's backup folder ([`ImportOptions::backup`]), if it can't: the
+/// import doesn't copy or move (`transfer`: as asked; `mode`: in effect, Add in a library that keeps
+/// its files in its own storage), or the folder is the destination `root`, inside it, or holds it —
+/// a backup there could land on the main copies themselves and be counted as made.
+pub fn backup_folder_error(mode: ImportMode, transfer: bool, root: Option<&Path>, backup: &Path) -> Option<String> {
+    if !transfer {
+        return Some("a backup copy is made only when the photos are copied or moved (mode copy or move)".into());
+    }
+    if mode == ImportMode::Add {
+        return Some("this library keeps its photos in its own storage, so no backup copy can be made".into());
+    }
+    let root = root?;
+    // (compared resolved: absolute, links and `..` followed, also for a folder that doesn't exist yet,
+    // so `<root>/../bk` beside the destination is no overlap)
+    let (b, r) = (crate::import_move::compare_key(backup), crate::import_move::compare_key(root));
+    (b.starts_with(&r) || r.starts_with(&b))
+        .then(|| format!("the backup folder {} must be outside the destination {} and not contain it", backup.display(), root.display()))
+}
+
+/// Why `opts.backup` can't be this import's backup folder in `s`, if it can't ([`backup_folder_error`]
+/// with the mode and destination the import will use). `None` without a backup folder.
+pub fn backup_refusal(s: &Session, opts: &ImportOptions) -> Option<String> {
+    let backup = opts.backup.as_deref().map(str::trim).filter(|b| !b.is_empty())?;
+    let transfer = matches!(opts.mode, ImportMode::Copy | ImportMode::Move);
+    let mode = if transfer && s.library.as_ref().is_some_and(|l| !l.on_disk) { ImportMode::Add } else { opts.mode };
+    let root = opts
+        .destination
+        .as_deref()
+        .filter(|d| !d.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.join("Originals")));
+    backup_folder_error(mode, transfer, root.as_deref(), Path::new(backup))
 }
 
 fn normalize_import_path(path: &str) -> String {
@@ -192,14 +307,22 @@ impl ImportJob {
         if matches!(mode, ImportMode::Copy | ImportMode::Move) && copy_root.is_none() {
             return Err(crate::EngineError::Other("copying or moving needs a destination folder or an open library".into()));
         }
+        let backup_root = opts.backup.as_deref().map(str::trim).filter(|b| !b.is_empty()).map(PathBuf::from);
+        if let Some(e) = backup_refusal(s, &opts) {
+            return Err(crate::cmd::bad("library.import", e));
+        }
         let fresh = opts.on_deleted == OnDeleted::Fresh;
+        let auto_reader = super::auto_read::AutoReader::new(s, &opts);
+        let scan_reader = super::negative_read::ScanReader::new(s, &opts);
         Ok(ImportJob {
             seq: Some(opts.rename_start.max(1)),
             opts,
             mode,
             lib_dir,
             copy_root,
+            backup_root,
             library: Some((s.catalog.clone(), fresh)),
+            stem_rivals: None,
             by_path: HashMap::new(),
             local_sizes: HashMap::new(),
             by_hash: HashMap::new(),
@@ -207,12 +330,15 @@ impl ImportJob {
             file_bytes: s.media.file_bytes.clone(),
             cache: std::mem::take(&mut s.import_probes),
             naming: s.xmp.naming,
+            region_frame: s.xmp.region_frame,
             listed: ListedFolders::default(),
             now: (s.clock)(),
             total: Default::default(),
             done: Default::default(),
             read_total: Default::default(),
             read_done: Default::default(),
+            auto_reader,
+            scan_reader,
         })
     }
 
@@ -234,7 +360,7 @@ impl ImportJob {
         self
     }
 
-    /// Expand `paths` (folders recursively, the library's own folder skipped) into the files an
+    /// Expand `paths` (folders recursively, the library's data folders skipped) into the files an
     /// import would handle; counted in [`ImportJob::total`].
     pub fn expand(&mut self, paths: &[String]) -> Vec<String> {
         self.expand_report(paths).files
@@ -352,7 +478,9 @@ impl ImportJob {
     pub fn prepare_files(&mut self, files: Vec<String>, cancel: &std::sync::atomic::AtomicBool) -> Prepared {
         use std::sync::atomic::Ordering::Relaxed;
         // the library as it was, kept for the ownership of the shared stem sidecars below
-        let library = self.look_up_library();
+        if let Some(library) = self.look_up_library() {
+            self.stem_rivals = Some(crate::sidecar::StemRivals::of_library(&library));
+        }
         self.listed.new_batch();
         let opts = self.opts.clone();
         let mode = self.mode;
@@ -385,11 +513,11 @@ impl ImportJob {
         crate::memory::release();
         // Who owns the shared stem sidecar (`IMG_0001.xmp`) among the library's files and the ones
         // arriving with this import: a JPEG or a TIFF arriving beside its raw reads its own sidecar
-        // and never the raw's packet (issue #1905).
-        let stems = crate::sidecar::ImportStems::for_import(
-            library.as_ref(),
-            todo.iter().zip(&probed).filter_map(|(path, info)| info.as_ref().ok().map(|i| (path.as_str(), i.kind))),
-        );
+        // and never the raw's packet (issue #1905), in this batch or a later one.
+        let arriving = || todo.iter().zip(&probed).filter_map(|(path, info)| info.as_ref().ok().map(|i| (path.as_str(), i.kind)));
+        let rivals = self.stem_rivals.get_or_insert_default();
+        let stems = crate::sidecar::ImportStems::against(rivals, arriving());
+        rivals.add(arriving());
         // The sidecar of every file that was probed, looked up for the batch at once: each is a few
         // names asked of the disk, which on a network share made a folder of thousands of photos wait
         // a round trip per name, one name after another.
@@ -411,6 +539,7 @@ impl ImportJob {
         let mut plan = Plan::default();
         for (path, info) in todo.into_iter().zip(probed) {
             if cancel.load(Relaxed) {
+                out.cut_short = true;
                 break;
             }
             let mut info = match info {
@@ -431,6 +560,7 @@ impl ImportJob {
             {
                 self.run_plan(&mut plan, &mut out, cancel);
                 if cancel.load(Relaxed) {
+                    out.cut_short = true;
                     break;
                 }
             }
@@ -454,13 +584,14 @@ impl ImportJob {
             // the XMP sidecar (or a file's embedded XMP), read before copying: its capture time files
             // and names the copy when the file itself has none (a skipped duplicate needs only that time)
             let raw = info.kind == MediaKind::Raw;
-            let has_embedded_xmp = raw || matches!(info.format.to_ascii_uppercase().as_str(), "JPEG" | "JPG" | "TIFF" | "TIF" | "PNG" | "WEBP");
             let skip_sidecar = duplicate_of.is_some() && info.captured.is_some() && !opts.read_duplicates;
             let target = crate::crs::Target::for_file(info.kind, &info.format, info.preview_only.is_some(), &info.meta.camera);
+            let frame = self.region_frame;
+            info.reframe_regions(frame);
             let mut embedded_sidecar = if skip_sidecar {
                 None
             } else {
-                info.xmp.as_deref().filter(|_| has_embedded_xmp).and_then(|x| match crate::sidecar::parse_sidecar(x, target) {
+                info.xmp.as_deref().and_then(|x| match crate::sidecar::parse_sidecar_with(x, target, frame) {
                     Ok(sc) => Some(sc),
                     Err(e) => {
                         log::warn!("import {path}: embedded XMP: {e}");
@@ -468,7 +599,7 @@ impl ImportJob {
                     }
                 })
             };
-            // Embedded XMP on a rendered file (JPEG, TIFF, PNG, WebP) has develop adjustments
+            // Embedded XMP on a rendered file (JPEG, TIFF, PNG, WebP, HEIF, PSD, JPEG XL) has develop adjustments
             // already baked into the pixels; only raws/DNGs keep foreign develop settings from embedded XMP.
             if !raw && let Some(sc) = &mut embedded_sidecar {
                 sc.develop = None;
@@ -477,11 +608,13 @@ impl ImportJob {
             let external_sidecar = if skip_sidecar {
                 None
             } else {
-                found_sidecar.and_then(|f| std::fs::read_to_string(f).ok()).and_then(|x| match crate::sidecar::parse_sidecar(&x, target) {
-                    Ok(sc) => Some(sc),
-                    Err(e) => {
-                        log::warn!("import {path}: XMP: {e}");
-                        None
+                found_sidecar.and_then(|f| crate::sidecar::read_import_sidecar(f.as_ref())).and_then(|x| {
+                    match crate::sidecar::parse_sidecar_with(&x, target, frame) {
+                        Ok(sc) => Some(sc),
+                        Err(e) => {
+                            log::warn!("import {path}: XMP: {e}");
+                            None
+                        }
                     }
                 })
             };
@@ -508,7 +641,14 @@ impl ImportJob {
                     existing,
                     reason: "content",
                     hash: Some(hash),
-                    file: Some(Box::new(FileFacts { meta: info.meta, captured: info.captured, orientation: info.orientation, sidecar })),
+                    file: Some(Box::new(FileFacts {
+                        meta: info.meta,
+                        captured: info.captured,
+                        orientation: info.orientation,
+                        stated_orientation: info.stated_orientation,
+                        sidecar,
+                        proraw_local_tone: info.proraw_local_tone,
+                    })),
                 }));
                 continue;
             }
@@ -523,7 +663,8 @@ impl ImportJob {
                     q.captured = info.captured.clone();
                     q.meta = info.meta.clone();
                     if let Some(sc) = &sidecar {
-                        crate::sidecar::merge_into(&mut q, sc, &self.now);
+                        // (the templates read no develop setting: `q`'s are dropped, so no profile list is needed)
+                        crate::sidecar::merge_into(&mut q, sc, &[], &self.now);
                     }
                     let name = if let Some(template) = opts.rename.as_deref().filter(|t| !t.trim().is_empty()) {
                         let Some(seq) = self.seq else {
@@ -541,6 +682,7 @@ impl ImportJob {
                     };
                     let folders = opts.organize.folders(&q);
                     let dir = folders.iter().fold(root.to_path_buf(), |d, f| d.join(f));
+                    let backup = self.backup_root.clone().map(|b| (root.to_path_buf(), b));
                     // the name this file gets depends on what a pending transfer of a like-named file
                     // into the same folder ends up with: that one goes first
                     let as_named = name.as_deref().unwrap_or(if own.is_empty() { "photo" } else { own.as_str() });
@@ -548,11 +690,12 @@ impl ImportJob {
                     if plan.pending_families.contains(&family) {
                         self.run_plan(&mut plan, &mut out, cancel);
                         if cancel.load(Relaxed) {
+                            out.cut_short = true;
                             break;
                         }
                     }
                     let how = if mode == ImportMode::Move && !crate::import_move::is_symlink(Path::new(&path)) {
-                        How::Place { name: name.unwrap_or(own) }
+                        How::Place { name: name.unwrap_or(own), owns_stem: stems.owns(&path) }
                     } else {
                         if mode == ImportMode::Move {
                             let reason = "a symbolic link: the file it points to was copied, the link and its target stay";
@@ -566,7 +709,7 @@ impl ImportJob {
                     // (transfers of one folder and name family can take each other's names, so they never run together)
                     plan.pending_families.insert(family);
                     plan.pending_hashes.extend(info.content_hash.clone());
-                    plan.transfers.push(Transfer { path, info, sidecar, dir, how, dng });
+                    plan.transfers.push(Transfer { path, info, sidecar, dir, how, dng, backup });
                     continue;
                 }
                 (ImportMode::Move, _) => {
@@ -580,9 +723,34 @@ impl ImportJob {
                 self.by_hash.insert(h.clone(), None);
             }
             self.done.fetch_add(1, Relaxed);
-            plan.slots.push(Slot::Item(PreparedItem::Ready(Box::new(ReadyFile { path, stored, info, sidecar, placed: None }))));
+            // (a file already inside the destination or the library is added where it is: nothing was copied to back up)
+            let backup = self
+                .backup_root
+                .as_ref()
+                .map(|_| Err("already inside the destination or the library: added where it is, so no backup copy was made".into()));
+            plan.slots.push(Slot::Item(PreparedItem::Ready(Box::new(ReadyFile {
+                path,
+                stored,
+                info,
+                sidecar,
+                placed: None,
+                backup,
+                written: Vec::new(),
+                auto_read: None,
+                scan: None,
+            }))));
         }
         self.run_plan(&mut plan, &mut out, cancel);
+        // (the slow part of Auto white balance for the preset's photos: here, not in the commit on the session's thread)
+        if self.auto_reader.read(&mut out.items, cancel) {
+            out.cut_short = true;
+        }
+        // (and the measurement of the scans the import converts, which Auto white balance is worked out after)
+        if self.scan_reader.read(&self.auto_reader, &mut out.items, cancel) {
+            out.cut_short = true;
+        }
+        // (`cut_short` says whether a Cancel stopped a file from being prepared: the flag itself may
+        // have been set after the last one was)
         out
     }
 
@@ -597,7 +765,10 @@ impl ImportJob {
                 Slot::Item(it) => it,
                 Slot::Transfer => match done.next().flatten() {
                     Some(it) => it,
-                    None => continue,
+                    None => {
+                        out.cut_short = true;
+                        continue;
+                    }
                 },
             };
             if let PreparedItem::Ready(r) = &item
@@ -628,6 +799,7 @@ impl Session {
         if let Some(info) = self.import_probes.get(&c.path) {
             p.as_shot_wb = info.as_shot_wb;
             p.embedded_lens = info.embedded_lens.map(Box::new);
+            p.proraw_local_tone = info.proraw_local_tone;
             p.preview_only = info.preview_only.clone();
         }
         p.develop = std::sync::Arc::new(p.import_defaults());
@@ -646,19 +818,23 @@ impl Session {
             level,
             source,
             origin: p.source.clone(),
-            info: crate::media::source_info(&p),
+            info: self.media.with_profiles_for(&p, crate::media::source_info(&p)),
             settings: p.develop.clone(),
             request: lightcraft_pipeline::RenderRequest::fit(render_edge, render_edge),
             key,
             cache: None,
             stages: None,
             view_cache: None,
+            original_keys: Default::default(),
             display: None,
             on_screen: false,
             slide: None,
             preview_cut: None,
             display_fit: None,
             ai_defringe: None,
+            curve_input: None,
+            cache_only: None,
+            source_edge: None,
         };
         let embedded = match (&self.media.preview_loader, c.kind) {
             (Some(l), MediaKind::Raw) => Some((c.path.clone(), l.clone(), edge)),
@@ -675,6 +851,8 @@ impl Session {
             embedded_on_disk: false,
             minimum_embedded_edge,
             small: Some(Box::new(small)),
+            cache_only: None,
+            tone_reference: None,
         })
     }
 
