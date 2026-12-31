@@ -18,6 +18,17 @@ Script: `fork-sync.sh` in this skill's base directory (in the repository,
 `test-fork-sync.sh [WORKDIR]`, next to it (throwaway repos; default `$TMPDIR/lightcraft-forksync-test`;
 pass a folder in the session's scratchpad). Both are copied from PhotoCraft's skill; keep the two in step.
 
+## How often: once a week
+
+Upstream moves many times a day; keeping up with it is not worth the merges, conflict fixes, rebuilds and catalog
+upgrades. Resync with upstream **at most once a week**, or when the user asks for it.
+
+- Don't sync, rebuild or restart the app because upstream has new commits, and don't offer to.
+- Note the date of each upstream merge in the report; if the last one is less than a week old, say so and skip the
+  upstream part (unless the user asked for this sync).
+- The PR workflow below does not need upstream: start a `claude/<topic>` branch from `alemax-main` as it is, and
+  after a merge only fast-forward `alemax-main` (`git pull --ff-only origin alemax-main`).
+
 ## Sync
 
 1. Preview: `fork-sync.sh --dry-run --push`.
@@ -40,16 +51,17 @@ pass a folder in the session's scratchpad). Both are copied from PhotoCraft's sk
 
 ## A requested change = one PR (claude/<topic> into alemax-main)
 
-0. Default state: on `alemax-main`, clean, synced. Never commit on it.
-1. Sync (`fork-sync.sh --push`), then `git switch -c claude/<topic> alemax-main`, commit, and
+0. Default state: on `alemax-main`, clean. Never commit on it.
+1. `git pull --ff-only origin alemax-main`, then `git switch -c claude/<topic> alemax-main`, commit, and
    `git push -u origin claude/<topic>`.
 2. `gh pr create --repo alemaxdesign/lightcraft --base alemax-main --head claude/<topic> --title "<type>(<scope>): …" --body …`
    - Always pass `--repo` and `--base`: the fork's default branch is main, and a PR must never target main or upstream.
    - No agent attribution in the body (house rule 15).
 3. The user reviews. Merge only when they say so: `gh pr merge <n> --repo alemaxdesign/lightcraft --squash`. Never
    `--merge` or `--rebase`; keep the branch (no `--delete-branch`).
-4. Sync again: the script sees the squash commit and reports the branch LANDED. Delete it locally and on origin,
-   then `git switch alemax-main`.
+4. `git switch alemax-main && git pull --ff-only origin alemax-main` (no upstream merge). Offer to delete the merged
+   branch: `git branch -D <b> && git push origin --delete <b>` (squash merges leave it unmerged in git's eyes; check
+   first that `git diff alemax-main <b>` is empty). The next weekly sync also reports it LANDED.
 
 Something for storytold goes on a separate branch cut from `upstream/main` with only those commits, never from
 alemax-main or a claude/<topic> branch (they carry fork-only changes). Open a PR to storytold only when the user
