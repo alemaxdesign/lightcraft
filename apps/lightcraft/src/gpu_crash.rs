@@ -1,5 +1,6 @@
 use super::prefs::config_dir;
 use super::window_gpu;
+use lightcraft_ui_egui::i18n::tr;
 
 /// The window's renderer (egui-wgpu): eframe's defaults, with LightCraft's backend choice — DX12
 /// alone on Windows unless `LIGHTCRAFT_GPU_BACKEND` / `WGPU_BACKEND` say otherwise (issue #136:
@@ -18,7 +19,9 @@ pub(crate) fn window_files(in_memory: bool) -> window_gpu::Files {
 }
 
 /// Written while the GPU compute device is created, removed once that returned
-/// (`lightcraft_gpu::backend::set_init_marker`). Not with `LIGHTCRAFT_NO_PREFS` (tests, scripts).
+/// (`lightcraft_gpu::backend::set_init_marker`); still there after a quit while a creation that
+/// passed its time limit was stuck in the driver (#3068). Not with `LIGHTCRAFT_NO_PREFS` (tests,
+/// scripts).
 fn gpu_marker_path() -> Option<std::path::PathBuf> {
     if std::env::var_os("LIGHTCRAFT_NO_PREFS").is_some() {
         return None;
@@ -27,7 +30,8 @@ fn gpu_marker_path() -> Option<std::path::PathBuf> {
 }
 
 /// Arm the GPU crash sentinel; if the previous launch left it behind (it died inside the GPU
-/// driver while creating the device), the notice to show — GPU rendering then starts off.
+/// driver while creating the device, or was quit while a creation that passed its time limit was
+/// still in the driver), the notice to show — GPU rendering then starts off.
 ///
 /// A `--memory` session writes nothing (issue #169): it neither arms the sentinel — which would
 /// create the settings folder — nor removes a marker it finds. It still honours one, so the GPU
@@ -50,7 +54,7 @@ pub(crate) fn gpu_crash_check_at(marker: Option<std::path::PathBuf>, in_memory: 
 
 pub(crate) fn gpu_crash_notice(what: &str) -> String {
     format!(
-        "LightCraft closed unexpectedly while using the GPU last time ({what}), so GPU rendering is now off and photos render on the CPU. \
+        "LightCraft closed unexpectedly, or was closed while the graphics driver was still setting up the GPU, last time ({what}), so GPU rendering is now off and photos render on the CPU. \
          To try the GPU again, turn on Settings → Performance → Use the GPU for rendering; to try another graphics backend, start LightCraft with \
          LIGHTCRAFT_GPU_BACKEND=dx12, vulkan or off (see docs/gpu-pipeline.md → Troubleshooting)."
     )
@@ -62,9 +66,7 @@ pub(crate) fn gpu_lost_marker_path() -> Option<std::path::PathBuf> {
     gpu_marker_path().map(|p| p.with_file_name("gpu-lost.marker"))
 }
 
-/// Why the GPU was lost, when the GPU pipeline stopped after a device failure in this process (a
-/// driver reset, a hang, the Windows watchdog): `None` for other reasons it is off, or when it
-/// never failed.
+/// Why the GPU pipeline stopped after a failure in this process, if it reported one.
 pub(crate) fn gpu_lost_reason() -> Option<String> {
     lightcraft_engine::gpu::unavailable_reason().and_then(|r| r.strip_prefix("stopped after a GPU failure: ").map(str::to_string))
 }
@@ -107,10 +109,12 @@ pub(crate) fn gpu_lost_check_at(marker: Option<&std::path::Path>, in_memory: boo
         log::warn!("could not remove {}: {e}", m.display());
     }
     Some(format!(
-        "The graphics driver reset the GPU or returned a broken image last time ({}) while photos rendered on it, so GPU rendering \
-         is now off and photos render on the CPU. To try the GPU again, turn on Settings → Performance → Use the GPU for rendering; \
-         an up-to-date graphics driver may help.",
-        reason.trim()
+        "{} ({}). {}",
+        tr("There was a GPU failure in the previous session"),
+        reason.trim(),
+        tr(
+            "GPU rendering is now off and photos render on the CPU. To try the GPU again, turn on Settings → Performance → Use the GPU for rendering."
+        ),
     ))
 }
 
@@ -176,7 +180,6 @@ pub(crate) fn older_amd_start(
 }
 
 fn older_amd_notice(card: &str) -> String {
-    use lightcraft_ui_egui::i18n::tr;
     format!(
         "{} ({card}). {}",
         tr("Photos render on the CPU because GPU rendering can freeze Macs with this graphics card"),
@@ -252,10 +255,8 @@ pub(crate) fn restart_args(args: impl IntoIterator<Item = std::ffi::OsString>, l
 
 /// What the restarted window says.
 fn gpu_lost_restart_notice() -> String {
-    lightcraft_ui_egui::i18n::tr(
-        "LightCraft restarted because the graphics driver reset the GPU. Your library was reopened; check that your latest changes are \
-         there. An import or export that was still running when it happened has to be started again.",
-    )
+    tr("LightCraft restarted because the window's GPU device was lost. Your library was reopened. Check that your latest changes are there. \
+         Restart any import or export that was still running.")
     .to_string()
 }
 

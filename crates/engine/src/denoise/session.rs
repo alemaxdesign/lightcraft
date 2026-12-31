@@ -170,7 +170,7 @@ impl Session {
             self.denoise_cancel_outdated() == Some(id)
         };
         self.media.denoise.remove(id);
-        self.media.forget(id);
+        self.media.forget_pixels(id);
         self.denoise.failed.remove(&id);
         self.denoise_check_photo(id);
         if restart {
@@ -187,6 +187,28 @@ impl Session {
             let hash = pin.sha256.as_ref().map(|h| format!(" (SHA-256 {h})")).unwrap_or_default();
             format!("Denoise model `{}` version {}{hash} is unavailable. Reinstall that model or choose another for this photo.", pin.id, pin.version)
         })
+    }
+
+    /// A lossless conversion leaves the raw data as they were under a new content identity: the photo keeps the
+    /// denoised picture its model made, which is renamed to the new identity. The old product stays for Undo.
+    pub(crate) fn denoise_carry_over(&mut self, before: &Photo, after: &Photo) {
+        if !eligible(before) || !eligible(after) {
+            return;
+        }
+        let Some(dir) = self.denoise_products_dir() else { return };
+        let Ok(active) = self.denoise_resolve(&before.develop) else { return };
+        let (from_key, to_key) = (
+            product_key(&active.fingerprint, before, hot_pixel_share(&before.develop)),
+            product_key(&active.fingerprint, after, hot_pixel_share(&after.develop)),
+        );
+        let (from, to) = (product_path(&dir, &from_key), product_path(&dir, &to_key));
+        if from_key == to_key || product::is_current(&to, &to_key) || !product::is_current(&from, &from_key) {
+            return;
+        }
+        if product::rekey(&from, &to, &from_key, &to_key).is_ok() {
+            self.denoise.products.insert(to_key);
+            self.denoise.dirty = true;
+        }
     }
 
     fn denoise_spec(&self, p: &Photo) -> Option<(DenoiseSpec, String)> {
@@ -222,14 +244,14 @@ impl Session {
         for id in self.media.denoise.ids() {
             if !now.contains_key(&id) {
                 self.media.denoise.remove(id);
-                self.media.forget(id);
+                self.media.forget_pixels(id);
                 changed = true;
             }
         }
         for (id, spec) in now {
             if self.media.denoise.spec(id).is_none_or(|old| old.key != spec.key) {
                 self.media.denoise.set(id, spec);
-                self.media.forget(id);
+                self.media.forget_pixels(id);
                 changed = true;
             }
         }
@@ -252,14 +274,14 @@ impl Session {
         match self.media.denoise.spec(id) {
             Some(have) if have.key != spec.key => {
                 self.media.denoise.remove(id);
-                self.media.forget(id);
+                self.media.forget_pixels(id);
                 self.denoise.generation += 1;
             }
             None if spec.product.is_file() && product::is_current(&spec.product, &spec.key) => {
                 // made by an export, or by another session
                 self.denoise.products.insert(spec.key.clone());
                 self.media.denoise.set(id, spec);
-                self.media.forget(id);
+                self.media.forget_pixels(id);
                 self.denoise.generation += 1;
             }
             _ => {}
@@ -524,7 +546,7 @@ impl Session {
         for id in self.media.denoise.ids() {
             if self.media.denoise.spec(id).is_some_and(|s| gone.contains(&s.product)) {
                 self.media.denoise.remove(id);
-                self.media.forget(id);
+                self.media.forget_pixels(id);
             }
         }
         self.denoise.generation += 1;

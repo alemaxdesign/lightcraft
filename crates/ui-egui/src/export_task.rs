@@ -1,7 +1,7 @@
 //! Background export: the Export dialog, File → Export with Preset and Export with Previous hand
 //! their batch to a worker thread so the window stays responsive. Photos are prepared on the UI
 //! thread ([`lightcraft_engine::export::prepare_export`]: cheap, needs the session) and rendered,
-//! encoded and written on the worker (several side by side: [`run_batch`]); its row in the
+//! encoded and written on the worker (several side by side: [`run_batch_with_history`]); its row in the
 //! activity stack shows the count, the file in progress and ✕ (issue #345).
 //!
 //! Needs [`crate::Services::write_shared`] (a thread-safe writer); without it (web) the batch runs
@@ -12,7 +12,7 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 
 use lightcraft_engine::activity::{Cancel, MAX_WAITING, TaskGuard};
-use lightcraft_engine::export::{AfterExport, Destination, ExportOptions, PreparedExport, run_batch};
+use lightcraft_engine::export::{AfterExport, Destination, ExportOptions, HistoryExport, PreparedExport, PublishedBatch, run_batch_with_history};
 use serde_json::{Value, json};
 
 use crate::LightcraftApp;
@@ -25,14 +25,22 @@ pub struct ExportTask {
     /// Photos started so far and the file in progress.
     pub progress: Arc<Mutex<(usize, String)>>,
     pub cancel: Arc<AtomicBool>,
-    /// The files (per-photo results), what [`AfterExport`] did with them (`applePhotos`) and
-    /// whether the export was cancelled (as the worker saw it when the batch ended).
-    rx: Receiver<Result<(Vec<Value>, Option<Value>, bool), String>>,
+    rx: Receiver<ExportOutcome>,
     /// The export's row in the activity stack (`activity.cancel` sets `cancel`).
     guard: TaskGuard,
     /// Why the files' folder isn't what the settings suggest (English, the translation key): `{album}` in the
     /// subfolder came out empty ([`lightcraft_engine::export::subfolder_album_warning`]). Said when the batch ends.
     warning: Option<String>,
+    /// The JPEG quality asked for when a file-size limit is set: the toast says when the limit
+    /// settled below it ([`limit_quality_note`]).
+    limit_from: Option<u8>,
+}
+
+struct ExportOutcome {
+    files: Result<Vec<Value>, String>,
+    photos: Option<Value>,
+    cancelled: bool,
+    history: Vec<HistoryExport>,
 }
 
 impl ExportTask {
@@ -76,10 +84,7 @@ pub fn start(
         app.services.write_shared.as_ref().ok_or("no background writer")?;
         // ✕ pressed on waiting exports since the last frame: they no longer count
         app.export_queue.retain(|q| !q.cancel.load(Ordering::Relaxed));
-        // each waiting export holds its prepared photos: as many as the activity line takes, no more
-        if app.export_queue.len() >= MAX_WAITING {
-            return Err(format!("{MAX_WAITING} exports are waiting already"));
-        }
+        check_room(app)?;
         let total = items.len();
         let cancel = Arc::new(AtomicBool::new(false));
         // English, like every row's label (the panel translates it); the count is its progress, "0 of n"
@@ -89,6 +94,15 @@ pub fn start(
         return Ok(json!({"background": true, "total": total, "queued": app.export_queue.len()}));
     }
     start_now(app, items, opts, to, after, warning)
+}
+
+/// Each waiting export holds its prepared photos: as many wait as the activity line takes, no more. Asked before an
+/// export is prepared too, as preparing commits an edit in progress.
+pub(crate) fn check_room(app: &LightcraftApp) -> Result<(), String> {
+    if waiting(app) >= MAX_WAITING {
+        return Err(format!("{MAX_WAITING} exports are waiting already"));
+    }
+    Ok(())
 }
 
 /// Why Print to PDF or a contact sheet can't start now: an export runs, or one waits its turn (it would jump it).
@@ -176,7 +190,9 @@ fn start_now(
         None => app.session.after_export(&opts)?,
     };
     let write = app.services.write_shared.clone().ok_or("no background writer")?;
+    let publish_new = app.services.publish_new;
     let total = items.len();
+    let limit_from = opts.limit_kb.map(|_| opts.quality);
     let progress = Arc::new(Mutex::new((0, String::new())));
     let cancel = Arc::new(AtomicBool::new(false));
     let (tx, rx) = channel();
@@ -188,13 +204,14 @@ fn start_now(
     let adding = crate::i18n::tr("Adding to Apple Photos…").to_string();
     let work = move || {
         let mut w = |path: &str, bytes: &[u8]| write(path, bytes);
-        let r = run_batch(items, &opts, &to, &mut w, lightcraft_engine::export::Disk::native(), false, &mut |done, name| {
+        let disk = lightcraft_engine::export::Disk { publish_new, ..lightcraft_engine::export::Disk::native() };
+        let PublishedBatch { files, history } = run_batch_with_history(items, &opts, &to, &mut w, disk, false, &mut |done, name| {
             if let Ok(mut g) = p.lock() {
                 *g = (done, name.to_string());
             }
             !c.load(Ordering::Relaxed)
         });
-        let r = r.map(|files| {
+        let photos = files.as_ref().ok().and_then(|files| {
             if !after.is_none() {
                 // Photos can't be stopped once asked: no ✕ from here, before the last look at
                 // the cancel flag, so a cancel either stops the export before Photos or is refused
@@ -203,17 +220,15 @@ fn start_now(
                     g.1 = adding;
                 }
             }
-            let cancelled = c.load(Ordering::Relaxed);
-            let photos = after.run(&files, cancelled);
-            (files, photos, cancelled)
+            after.run(files, c.load(Ordering::Relaxed))
         });
-        let _ = tx.send(r);
+        let _ = tx.send(ExportOutcome { files, photos, cancelled: c.load(Ordering::Relaxed), history });
     };
     #[cfg(not(target_arch = "wasm32"))]
     std::thread::Builder::new().name("export".into()).spawn(work).map_err(|e| e.to_string())?;
     #[cfg(target_arch = "wasm32")]
     work();
-    app.export = Some(ExportTask { total, progress, cancel, rx, guard, warning });
+    app.export = Some(ExportTask { total, progress, cancel, rx, guard, warning, limit_from });
     Ok(json!({"background": true, "total": total}))
 }
 
@@ -226,7 +241,8 @@ pub fn start_contact_sheet(app: &mut LightcraftApp, params: &Value) -> Result<Va
     let path = params.get("path").and_then(Value::as_str).filter(|s| !s.trim().is_empty()).ok_or("missing path")?.to_string();
     app.session.check_write_target(&path)?;
     let guard = app.session.original_guard();
-    let prepared = lightcraft_engine::contact_sheet::prepare(&mut app.session, params)?;
+    let mut prepared = lightcraft_engine::contact_sheet::prepare(&mut app.session, params)?;
+    let history = std::mem::take(&mut prepared.history);
     let total = prepared.len();
     let write = app.services.write_shared.clone();
     let progress = Arc::new(Mutex::new((0, String::new())));
@@ -253,7 +269,8 @@ pub fn start_contact_sheet(app: &mut LightcraftApp, params: &Value) -> Result<Va
                 Ok(vec![json!({"path": path, "pages": doc.pages, "photos": doc.photos, "bytes": doc.bytes.len(), "contactSheet": true})])
             });
         // a PDF isn't something Photos imports: contact sheets never add to Apple Photos
-        let _ = tx.send(result.map(|files| (files, None, c.load(Ordering::Relaxed))));
+        let history = if result.is_ok() { history } else { Vec::new() };
+        let _ = tx.send(ExportOutcome { files: result, photos: None, cancelled: c.load(Ordering::Relaxed), history });
     };
     #[cfg(not(target_arch = "wasm32"))]
     std::thread::Builder::new().name("contact-sheet".into()).spawn(work).map_err(|e| e.to_string())?;
@@ -261,7 +278,7 @@ pub fn start_contact_sheet(app: &mut LightcraftApp, params: &Value) -> Result<Va
     work();
     let row = app.session.activity.start("export", "Exporting contact sheet", Cancel::Flag(cancel.clone()));
     row.progress(0, total as u64);
-    app.export = Some(ExportTask { total, progress, cancel, rx, guard: row, warning: None });
+    app.export = Some(ExportTask { total, progress, cancel, rx, guard: row, warning: None, limit_from: None });
     Ok(json!({"background": true, "total": total}))
 }
 
@@ -277,7 +294,7 @@ pub fn start_print(app: &mut LightcraftApp, params: &Value) -> Result<Value, Str
     app.session.check_write_target(&path)?;
     let guard = app.session.original_guard();
     let settings = app.session.print.clone();
-    let ids = app.session.targets(params).map_err(|e| e.to_string())?;
+    let ids = app.session.targets_in_shown_order(params).map_err(|e| e.to_string())?;
     let prepared = compose::prepare(&mut app.session, &settings, &ids)?;
     let total = prepared.len();
     let title = std::path::Path::new(&path).file_stem().and_then(|n| n.to_str()).unwrap_or("Print").to_string();
@@ -307,7 +324,7 @@ pub fn start_print(app: &mut LightcraftApp, params: &Value) -> Result<Value, Str
                 }
                 Ok(vec![json!({"path": path, "pages": pages.len(), "photos": photos, "bytes": bytes.len(), "print": true})])
             });
-        let _ = tx.send(result.map(|files| (files, None, c.load(Ordering::Relaxed))));
+        let _ = tx.send(ExportOutcome { files: result, photos: None, cancelled: c.load(Ordering::Relaxed), history: Vec::new() });
     };
     #[cfg(not(target_arch = "wasm32"))]
     std::thread::Builder::new().name("print".into()).spawn(work).map_err(|e| e.to_string())?;
@@ -315,7 +332,7 @@ pub fn start_print(app: &mut LightcraftApp, params: &Value) -> Result<Value, Str
     work();
     let row = app.session.activity.start("export", "Printing to PDF", Cancel::Flag(cancel.clone()));
     row.progress(0, total as u64);
-    app.export = Some(ExportTask { total, progress, cancel, rx, guard: row, warning: None });
+    app.export = Some(ExportTask { total, progress, cancel, rx, guard: row, warning: None, limit_from: None });
     Ok(json!({"background": true, "total": total}))
 }
 
@@ -339,6 +356,22 @@ pub fn apple_photos_note(outcome: &Value) -> String {
         m += &format!(" ({w})");
     }
     m
+}
+
+/// Below this JPEG quality a file-size limit leaves smooth areas such as skies blotchy (issue #3033).
+/// The Export dialog's warning estimates the same thing beforehand from the bits per pixel
+/// (`lightcraft_engine::export::TIGHT_LIMIT_BITS_PER_PIXEL`); this reports what the encode did.
+const LOW_LIMIT_QUALITY: u64 = 40;
+
+/// The toast's account of a file-size limit set with quality `requested`: the lowest quality it
+/// settled on across `files`, and what to do when that is low. None when the limit lowered no file.
+pub fn limit_quality_note(files: &[Value], requested: u8) -> Option<String> {
+    let q = files.iter().filter_map(|f| f.get("quality").and_then(Value::as_u64)).filter(|&q| q < u64::from(requested)).min()?;
+    Some(if q < LOW_LIMIT_QUALITY {
+        crate::i18n::tr_format!("JPEG quality {q} to fit the size limit (a smaller size or a larger limit keeps more quality)", q = q)
+    } else {
+        crate::i18n::tr_format!("JPEG quality {q} to fit the size limit", q = q)
+    })
 }
 
 /// Per frame: when an Apple Photos import that no export task reports finishes (`app.export`
@@ -366,8 +399,21 @@ pub fn poll_photos(app: &mut LightcraftApp, ctx: &egui::Context) {
 #[cfg(target_arch = "wasm32")]
 pub fn poll_photos(_: &mut LightcraftApp, _: &egui::Context) {}
 
-/// What a finished export says: how many files were written, skipped or failed, and the Apple Photos note.
-fn export_summary(files: &[Value], photos: Option<&Value>, total: usize, cancelled: bool) -> String {
+/// What the written files lost that the photos have: transparency, from a Smart Preview, or an exposure offset, in a DNG.
+pub(crate) fn loss_note(files: &[Value]) -> Option<String> {
+    let warned = |key: &str| files.iter().any(|f| f[key].is_string());
+    let transparency = warned("transparencyWarning").then(|| {
+        crate::i18n::tr("Exports from Smart Previews may have lost transparency. Reconnect the originals and export again to preserve transparency.")
+    });
+    let exposure = warned("exposureWarning").then(|| {
+        crate::i18n::tr("DNGs can't keep the exposure offset some of these photos get with their camera profile. Opened with it, they look darker.")
+    });
+    transparency.into_iter().chain(exposure).map(str::to_string).reduce(|a, b| format!("{a} · {b}"))
+}
+
+/// What a finished export says: how many files were written, skipped or failed, the quality a size
+/// limit (set with quality `limit_from`) settled on, and any Smart Preview or Apple Photos note.
+pub(crate) fn export_summary(files: &[Value], photos: Option<&Value>, total: usize, cancelled: bool, limit_from: Option<u8>) -> String {
     let sheet = files.first().filter(|f| f["contactSheet"] == true);
     let ok = files.iter().filter(|f| f.get("path").is_some()).count();
     let failed: Vec<&Value> = files.iter().filter(|f| f.get("error").is_some()).collect();
@@ -384,6 +430,14 @@ fn export_summary(files: &[Value], photos: Option<&Value>, total: usize, cancell
     }
     if let Some(first) = failed.first() {
         m += &crate::i18n::tr_format!(" · {} failed: {}", failed.len(), first["error"].as_str().unwrap_or("error"));
+    }
+    if let Some(note) = limit_from.and_then(|q| limit_quality_note(files, q)) {
+        m += " · ";
+        m += &note;
+    }
+    if let Some(note) = loss_note(files) {
+        m += " · ";
+        m += &note;
     }
     if cancelled {
         m += " · cancelled";
@@ -405,30 +459,37 @@ pub fn poll(app: &mut LightcraftApp, ctx: &egui::Context) {
         return;
     };
     match task.rx.try_recv() {
-        Ok(r) => {
-            let cancelled = matches!(&r, Ok((_, _, true)));
+        Ok(ExportOutcome { files, photos, cancelled, history }) => {
             let total = task.total;
             let warning = task.warning.clone();
+            let limit_from = task.limit_from;
             app.export = None;
             // Photos refused (permission, not installed…), or the files not where the subfolder suggests: leave
             // it on screen longer
-            let photos_failed = matches!(&r, Ok((_, Some(p), _)) if p.get("error").is_some());
-            let warned = r.is_ok() && warning.is_some();
-            let msg = match r {
-                Ok((files, photos, _)) => {
-                    let mut m = export_summary(&files, photos.as_ref(), total, cancelled);
+            let photos_failed = photos.as_ref().is_some_and(|p| p.get("error").is_some());
+            let warned = files.as_ref().is_ok_and(|files| warning.is_some() || loss_note(files).is_some());
+            let save_error = app.session.record_history_exports(history).err();
+            let mut msg = match files {
+                Ok(files) => {
+                    let mut m = export_summary(&files, photos.as_ref(), total, cancelled, limit_from);
                     let mut last = json!({"files": files, "cancelled": cancelled, "applePhotos": photos});
                     if let Some(w) = &warning {
                         m += " · ";
                         m += crate::i18n::tr(w);
                         last["warning"] = json!(w);
                     }
+                    if let Some(error) = &save_error {
+                        last["notSaved"] = json!(error.to_string());
+                    }
                     app.last_export_result = Some(last);
                     m
                 }
                 Err(e) => e,
             };
-            if photos_failed || warned {
+            if let Some(error) = &save_error {
+                msg += &crate::i18n::tr_format!(" · History boundary not saved: {error}", error = error);
+            }
+            if photos_failed || warned || save_error.is_some() {
                 app.toast_for(ctx, msg, 15.0);
             } else {
                 app.toast(ctx, msg);
@@ -538,7 +599,7 @@ mod contact_sheet_tests {
         app.session.activity.cancel(rows[0].id).unwrap();
         assert!(app.export.as_ref().unwrap().cancel.load(Ordering::Relaxed), "the stack's ✕ stops the sheet");
         let task = app.export.take().unwrap();
-        assert!(task.rx.recv_timeout(Duration::from_secs(20)).unwrap().is_err(), "a stopped sheet is not written");
+        assert!(task.rx.recv_timeout(Duration::from_secs(20)).unwrap().files.is_err(), "a stopped sheet is not written");
         drop(task);
         assert!(app.session.activity.list().is_empty(), "the row goes with the export");
     }
@@ -553,7 +614,7 @@ mod contact_sheet_tests {
         start_contact_sheet(&mut app, &json!({"path": "Cancelled.pdf", "ids": ids})).unwrap();
         app.export.as_ref().unwrap().cancel.store(true, Ordering::Relaxed);
         let task = app.export.take().unwrap();
-        assert!(task.rx.recv_timeout(Duration::from_secs(20)).unwrap().is_err());
+        assert!(task.rx.recv_timeout(Duration::from_secs(20)).unwrap().files.is_err());
     }
 }
 
@@ -672,10 +733,55 @@ mod tests {
         let r = app.run("app.export", json!({"preset": "Album folders", "dir": dir.to_string_lossy(), "background": true})).unwrap();
         assert!(r.get("background").is_none(), "ran here: {r}");
         let warning = r["warning"].as_str().expect("the export says it").to_string();
-        crate::panels::grid::preset_export_done(&mut app, &ctx, Ok(r));
+        crate::panels::grid::preset_export_done(&mut app, &ctx, Ok(r), None);
         let toast = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
         assert!(toast.contains(crate::i18n::tr(&warning)), "{toast}");
         assert_eq!(written.lock().unwrap().len(), 1);
+    }
+
+    /// Without a background writer (the web), a photo of an Export with Preset that fails is still named by what the
+    /// menu says afterwards, which replaces the export's own toast.
+    #[test]
+    fn a_foreground_preset_export_names_the_photo_that_failed() {
+        let mut tried = 0;
+        let services = crate::Services {
+            write: Some(Box::new(move |_: &str, _: &[u8]| {
+                tried += 1;
+                if tried == 2 { Err("the disk said no".into()) } else { Ok(()) }
+            })),
+            write_shared: None,
+            ..Default::default()
+        };
+        let mut app = LightcraftApp::new(lightcraft_engine::Session::with_demo(), services);
+        let ctx = egui::Context::default();
+        let ids: Vec<u64> = app.session.visible_cloned().iter().take(3).map(|p| p.0).collect();
+        app.session.execute("export.savePreset", &json!({"name": "Small", "params": {"longEdge": 32, "format": "png"}})).unwrap();
+
+        let r = app.run("app.export", json!({"preset": "Small", "ids": ids, "dir": "/lc-test-out", "background": true})).unwrap();
+        crate::panels::grid::preset_export_done(&mut app, &ctx, Ok(r), None);
+        let toast = app.ui.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+        assert!(toast.contains("2 of 3") && toast.contains("the disk said no"), "{toast}");
+    }
+
+    /// Issue #3033: the toast says which quality a size limit settled on (the lowest of the batch)
+    /// and, when it is low, what keeps more; nothing when the limit lowered nothing.
+    #[test]
+    fn a_size_limit_quality_reads_well() {
+        assert_eq!(limit_quality_note(&[json!({"path": "a.jpg"})], 90), None);
+        assert_eq!(limit_quality_note(&[json!({"path": "a.jpg", "quality": 90})], 90), None, "the limit changed nothing");
+        let fine = limit_quality_note(&[json!({"path": "a.jpg", "quality": 90}), json!({"path": "b.jpg", "quality": 72})], 90);
+        assert_eq!(fine.as_deref(), Some("JPEG quality 72 to fit the size limit"));
+        let low = limit_quality_note(&[json!({"path": "a.jpg", "quality": 12}), json!({"error": "disk full"})], 90);
+        assert_eq!(low.as_deref(), Some("JPEG quality 12 to fit the size limit (a smaller size or a larger limit keeps more quality)"));
+    }
+
+    /// The whole toast line: the size limit's note comes before " · cancelled" and only with a limit.
+    #[test]
+    fn the_export_summary_names_the_size_limit_quality() {
+        let files = [json!({"path": "a.jpg", "quality": 72})];
+        assert_eq!(export_summary(&files, None, 1, false, None), "Exported 1 of 1 photo");
+        assert_eq!(export_summary(&files, None, 1, false, Some(90)), "Exported 1 of 1 photo · JPEG quality 72 to fit the size limit");
+        assert_eq!(export_summary(&files, None, 2, true, Some(90)), "Exported 1 of 2 photos · JPEG quality 72 to fit the size limit · cancelled");
     }
 
     /// The toast's Apple Photos part (issue #236): the count and album, a partial import's
