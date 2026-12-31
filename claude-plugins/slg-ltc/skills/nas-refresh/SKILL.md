@@ -5,15 +5,17 @@ description: Refresh a LightCraft library from its folder on the NAS - scan firs
 
 # nas-refresh
 
-Brings a LightCraft library up to date with a folder on the NAS (`/Volumes/Multimedia/…`), through the running
-app's control channel. Script: `nas_refresh.py` in this skill's base directory (in the repository,
-`claude-plugins/slg-ltc/skills/nas-refresh/`). Run it from the LightCraft repository root (it uses
-`target/release/lightcraft-cli`, or `$LIGHTCRAFT_CLI`).
+Brings a LightCraft library up to date with a folder on the NAS (`/Volumes/Multimedia/…`). LightCraft does the
+work, driven through its MCP server (`lightcraft` tools: `command_run {id, params}`, or the `cmd_*` tools), with the
+app running on `--control 18731`. No script walks the NAS or imports file by file: the scan, the import and the
+previews are the app's own commands, and its activity stack shows their progress.
 
 ## Rules
 
-- **The NAS is read-only.** Photos are referenced in place (`mode: add`); nothing is copied, moved, renamed or
-  deleted there, no XMP is written (autoWrite stays off) and none is read (`readMetadata: false`).
+- **The NAS is read-only.** Photos are referenced in place (`mode: "add"`); nothing is copied, moved, renamed or
+  deleted there, and no XMP is written: check `library.xmpPreferences {}` → `autoWrite: false` before applying and
+  stop if it is on. A synchronize does not read sidecars again (`readMetadata: false`); a new photo's sidecar or
+  embedded XMP is read once when it comes in, as for any import.
 - **Nothing is removed from the library.** Photos whose file is gone stay, marked missing (`removeMissing: false`).
   Removing them is a separate decision for the user.
 - **Scan, show, then ask.** The scan changes nothing. Apply only after the user agreed to the counts it showed;
@@ -32,28 +34,37 @@ app's control channel. Script: `nas_refresh.py` in this skill's base directory (
    background from the repository root:
    `./target/release/lightcraft --library "<library>" --no-demo --control 18731`, and keep the Mac awake with
    `caffeinate -i -m -s -w <app pid>` (a long import must survive a locked screen).
-3. **Scan (changes nothing):**
-   `python3 <skill dir>/nas_refresh.py scan --library "<library>" --nas "<NAS folder>" --out /Volumes/PhotoEditing/lightcraft-work/tmp/nas-refresh-<name>`
-   - Library already has photos under the folder → `folder.scanChanges`: new, missing, moved, unreadable files,
-     sidecars changed elsewhere.
-   - Library has none there yet (an empty library, or a NAS folder never imported) → `library.importPreview`:
-     the photos it would add, duplicates, unreadable files, unsupported files skipped.
-4. **Show the user the counts:** new photos by format and by top folder, missing, moved, unreadable (name them:
-   e.g. videos saved under a photo extension), unsupported files left out (videos, documents). Ask whether to
-   apply.
-5. **Apply** on the user's OK: `python3 <skill dir>/nas_refresh.py apply --plan <out>/nas-refresh-plan.json`. It
-   synchronizes or imports in place, waits for the photo count to settle, then builds the standard previews of the
-   new photos only (never the whole library) and writes `nas-refresh-result.json`.
-6. **Check and record:** `library.info` shows the new count and `unsavedOps: 0`. Update the library's row in
-   `libraries.md` (photos, size, last refresh). If the pictures-library session asked to be told, send it the
-   counts, the new id range and the files left out.
+3. **Scan (changes nothing).** First `catalog.query {filter: {folder: "<NAS folder>", subfolders: true}, limit: 1}`:
+   - `total` > 0, the library already has photos there → `folder.scanChanges {path: "<NAS folder>", mode: "full"}`:
+     `new`, `duplicates`, `unreadable`, `changed`, `missing`, `moved`, `metadata`.
+   - `total` = 0, an empty library or a NAS folder never imported → `library.importPreview {paths: ["<NAS folder>"]}`:
+     `candidates` (with `duplicate?` and `error?`), `skipped.unsupported`, `skipped.unreadable`, `scanLimited`.
 
+   Save the answer to `/Volumes/PhotoEditing/lightcraft-work/tmp/nas-refresh-<library>/scan.json`, with
+   `library.info` (photo count) at the time of the scan.
+4. **Show the user the counts:** new photos by format and by top folder, missing, moved, changed, unreadable (name
+   them: e.g. videos saved under a photo extension), unsupported files left out (videos, documents). Ask whether to
+   apply.
+5. **Apply** on the user's OK, and only if `library.info` still shows the photo count of the scan (otherwise scan
+   again):
+   - After `folder.scanChanges`: `folder.synchronize {path: "<NAS folder>", mode: "full", scanned: true,
+     importNew: true, relinkMoved: true, removeMissing: false, readMetadata: false}`. With `scanned: true` it uses
+     the scan the user saw and refuses if the folder changed since; one undo step.
+   - After `library.importPreview`: `library.import {paths: ["<NAS folder>"], mode: "add"}`.
+   - Watch `activity.list` until the import's row is gone, then build the previews of the folder's photos:
+     `catalog.query {filter: {folder: "<NAS folder>", subfolders: true}}` (paged with `offset`/`limit`) for the ids,
+     then `library.buildPreviews {ids, size: "standard", queue: true}`. Photos with previews already are skipped,
+     so only the new ones are built; never build the whole library. Follow it with `library.previewProgress`.
+   - Save the results (imported, relinked, failed, previews built) to `result.json` next to `scan.json`.
 ## Notes
 
 - Videos (.mov, .mp4, .wmv, …) are reported unsupported by the import preview or come in as unreadable: LightCraft
   does not decode them. Report them; don't retry.
-- A request answered "the app drew no frame for 5 s, so the request was not run" did not run: the script retries it.
-- `catalog.query` without a filter lists only the current view; the script passes `filter: {}` for the whole
-  catalog.
+- A request answered "the app drew no frame for 5 s, so the request was not run" did not run: send it again.
+- `catalog.query` without a filter lists only the current view; pass a `filter` (`{}` for the whole catalog).
+- `changed` originals (same path, different size) are not updated by a synchronize: report them, and
+  `photo.reload {ids}` them only on the user's OK.
+- The raw control channel (no MCP) takes `{"id":1,"method":"engine.execute","params":{"command":"<id>","params":{…}}}`;
+  `app.quit` is sent as its own method.
 - The first refresh of a big NAS folder can take hours (about 5 photos a second for the import and 4–5 for the
   previews): report progress if asked, from the app's activity or `library.previewProgress`.
